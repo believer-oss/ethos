@@ -610,6 +610,7 @@ where
                             port: status.port,
                             netimgui_port: status.netimgui_port,
                             ready: status.ready.unwrap_or(false),
+                            agones: None,
                         };
 
                         let args = state.engine.create_launch_args(

@@ -50,9 +50,9 @@
 			fetchingServers = true;
 			try {
 				if (multiClusterEnabled && selectedCluster) {
-					servers = await getClusterServers(selectedCluster);
+					servers = await getClusterServers(selectedCluster, undefined, true);
 				} else {
-					servers = await getServers();
+					servers = await getServers(undefined, true);
 				}
 			} catch (e) {
 				await handleError(e);
@@ -189,6 +189,7 @@
 >
 	<ServerTable
 		{servers}
+		cluster={multiClusterEnabled ? selectedCluster : ''}
 		onUpdateServers={async () => {
 			await updateServers();
 		}}

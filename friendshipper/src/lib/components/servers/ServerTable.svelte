@@ -18,7 +18,7 @@
 	} from 'flowbite-svelte-icons';
 	import { emit } from '@tauri-apps/api/event';
 	import { ProgressModal } from '@ethos/core';
-	import type { GameServerResult, SyncClientRequest } from '$lib/types';
+	import type { GameServerResult, ServerTarget, SyncClientRequest } from '$lib/types';
 	import { LaunchMode } from '$lib/types';
 	import { appConfig, backgroundSyncInProgress, builds, dynamicConfig } from '$lib/stores';
 	import { syncClient } from '$lib/builds';
@@ -28,12 +28,47 @@
 		terminateServer
 	} from '$lib/gameServers';
 	import ServerLogsModal from '$lib/components/servers/ServerLogsModal.svelte';
+	import ConfirmModal from '$lib/components/ConfirmModal.svelte';
+	import { agonesServerText, serverTarget, terminateAgonesText } from '$lib/gameServerRows';
 
 	const defaultLogTooltip = 'Download server logs';
 
 	export let servers: GameServerResult[] = [];
 	export let onUpdateServers: () => Promise<void>;
 	export let showHeader = false;
+	/** The cluster the servers were listed from; empty for the default one. Agones rows act there. */
+	export let cluster = '';
+
+	// Terminating an Agones server asks first: it may end a running match.
+	let terminateOpen = false;
+	let terminateTitle = '';
+	let terminating: GameServerResult | null = null;
+
+	const handleTerminate = async (server: GameServerResult) => {
+		if (server.agones) {
+			terminating = server;
+			terminateTitle = terminateAgonesText(server.name, server.agones);
+			terminateOpen = true;
+			return;
+		}
+		await terminateServer(server.name);
+		await onUpdateServers();
+	};
+
+	const terminateAgones = async (server: GameServerResult) => {
+		try {
+			await terminateServer(server.name, serverTarget(server, cluster));
+		} catch (e) {
+			await emit('error', e);
+		}
+		await onUpdateServers();
+	};
+
+	const onTerminateAnswer = (yes: boolean) => {
+		const server = terminating;
+		terminating = null;
+		if (yes && server) void terminateAgones(server);
+	};
 
 	// Loading states
 	let syncing = false;
@@ -44,6 +79,7 @@
 	// logs modal
 	let showServerLogsModal = false;
 	let selectedServerName = '';
+	let selectedServerTarget: ServerTarget | null = null;
 
 	const formatServerName = (name: string): string => {
 		if (name.length > 30) {
@@ -87,7 +123,7 @@
 	const handleDownloadLogs = async (server: GameServerResult) => {
 		downloadingLogs = true;
 		logTooltip = 'Downloading...';
-		await downloadServerLogs(server.name);
+		await downloadServerLogs(server.name, serverTarget(server, cluster));
 
 		if (downloadingLogs) {
 			logTooltip = 'Done!';
@@ -157,9 +193,12 @@
 						? 'bg-secondary-700 dark:bg-space-900'
 						: 'bg-secondary-800 dark:bg-space-950'}"
 				>
-					<TableBodyCell class="py-2 w-64 max-w-[16rem] text-xs"
-						>{formatServerName(server.displayName || server.name)}</TableBodyCell
-					>
+					<TableBodyCell class="py-2 w-64 max-w-[16rem] text-xs" title={server.name}
+						>{formatServerName(server.displayName || server.name)}
+						{#if server.agones}
+							<p class="text-gray-400 dark:text-gray-400">{agonesServerText(server.agones)}</p>
+						{/if}
+					</TableBodyCell>
 					<TableBodyCell
 						class="py-2 w-28 max-w-[7rem] break-normal overflow-ellipsis whitespace-nowrap text-xs"
 						><code>{server.version.substring(0, 8)}</code></TableBodyCell
@@ -169,19 +208,23 @@
 						>{getAgeString(server.creationTimestamp)}</TableBodyCell
 					>
 					<TableBodyCell class="py-2 flex gap-2 justify-end">
-						<Button
-							outline
-							disabled={syncing || $backgroundSyncInProgress}
-							size="sm"
-							on:click={async () => handleSyncClient(server)}
-							>Sync & Join
-						</Button>
+						<!-- The backend allocates Agones servers, so they have no join or launch actions. -->
+						{#if !server.agones}
+							<Button
+								outline
+								disabled={syncing || $backgroundSyncInProgress}
+								size="sm"
+								on:click={async () => handleSyncClient(server)}
+								>Sync & Join
+							</Button>
+						{/if}
 						<Button
 							outline
 							size="sm"
 							on:click={() => {
 								showServerLogsModal = true;
 								selectedServerName = server.name;
+								selectedServerTarget = serverTarget(server, cluster) ?? null;
 							}}
 						>
 							<CodeOutline class="w-4 h-4" />
@@ -212,7 +255,7 @@
 								on:click={async () => {
 									progressModalTitle = 'Copying profile data';
 									syncing = true;
-									await copyProfileDataFromGameserver(server.name);
+									await copyProfileDataFromGameserver(server.name, serverTarget(server, cluster));
 									syncing = false;
 								}}
 							>
@@ -224,45 +267,44 @@
 								>Copy profile data
 							</Tooltip>
 						{/if}
-						<Button
-							outline
-							size="sm"
-							on:click={() => {
-								handleCopyText(server);
-							}}
-						>
-							<FileCopyOutline class="w-4 h-4" />
-						</Button>
-						<Tooltip
-							class="w-auto text-xs text-primary-400 bg-secondary-600 dark:bg-space-800"
-							placement="bottom"
-							>Copy launch URL
-						</Tooltip>
-						{#if $dynamicConfig.mobileURLScheme?.length > 0}
+						{#if !server.agones}
 							<Button
 								outline
 								size="sm"
 								on:click={() => {
-									void handleCopyMobileLaunchText(server);
+									handleCopyText(server);
 								}}
 							>
-								<PhoneOutline class="w-4 h-4" />
+								<FileCopyOutline class="w-4 h-4" />
 							</Button>
+							<Tooltip
+								class="w-auto text-xs text-primary-400 bg-secondary-600 dark:bg-space-800"
+								placement="bottom"
+								>Copy launch URL
+							</Tooltip>
+							{#if $dynamicConfig.mobileURLScheme?.length > 0}
+								<Button
+									outline
+									size="sm"
+									on:click={() => {
+										void handleCopyMobileLaunchText(server);
+									}}
+								>
+									<PhoneOutline class="w-4 h-4" />
+								</Button>
+							{/if}
+							<Tooltip
+								class="w-auto text-xs text-primary-400 bg-secondary-600 dark:bg-space-800"
+								placement="bottom"
+								>Copy mobile launch URL
+							</Tooltip>
 						{/if}
-						<Tooltip
-							class="w-auto text-xs text-primary-400 bg-secondary-600 dark:bg-space-800"
-							placement="bottom"
-							>Copy mobile launch URL
-						</Tooltip>
 						<Button
 							outline
 							disabled={syncing}
 							size="sm"
 							color="red"
-							on:click={async () => {
-								await terminateServer(server.name);
-								await onUpdateServers();
-							}}
+							on:click={async () => handleTerminate(server)}
 						>
 							Terminate
 						</Button>
@@ -274,4 +316,13 @@
 </Table>
 
 <ProgressModal bind:showModal={syncing} title={progressModalTitle} />
-<ServerLogsModal bind:showModal={showServerLogsModal} serverName={selectedServerName} />
+<ServerLogsModal
+	bind:showModal={showServerLogsModal}
+	serverName={selectedServerName}
+	target={selectedServerTarget}
+/>
+<ConfirmModal
+	bind:showModal={terminateOpen}
+	title={terminateTitle}
+	resultCallback={onTerminateAnswer}
+/>

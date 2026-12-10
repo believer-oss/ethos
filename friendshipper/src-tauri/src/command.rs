@@ -1476,11 +1476,15 @@ pub async fn get_merge_queue(
 pub async fn get_servers(
     state: tauri::State<'_, State>,
     commit: Option<String>,
+    agones: Option<bool>,
 ) -> Result<Vec<GameServerResults>, TauriError> {
     let mut req = state.client.get(format!("{}/servers", state.server_url));
 
     if let Some(commit) = commit {
         req = req.query(&[("commit", commit)]);
+    }
+    if agones == Some(true) {
+        req = req.query(&[("agones", "true")]);
     }
 
     match req.send().await {
@@ -1526,6 +1530,7 @@ pub async fn get_cluster_servers(
     state: tauri::State<'_, State>,
     cluster: Option<String>,
     commit: Option<String>,
+    agones: Option<bool>,
 ) -> Result<Vec<GameServerResults>, TauriError> {
     let mut req = state
         .client
@@ -1536,6 +1541,9 @@ pub async fn get_cluster_servers(
     }
     if let Some(commit) = commit {
         req = req.query(&[("commit", commit)]);
+    }
+    if agones == Some(true) {
+        req = req.query(&[("agones", "true")]);
     }
 
     match req.send().await {
@@ -1596,14 +1604,30 @@ pub async fn launch_server(
     Ok(())
 }
 
+/// The query naming which server a server action is for: an Agones server, and the cluster it was listed
+/// from, or neither for Friendshipper's own servers.
+fn server_target(cluster: Option<String>, agones: Option<bool>) -> Vec<(&'static str, String)> {
+    let mut query = Vec::new();
+    if agones == Some(true) {
+        query.push(("agones", "true".to_string()));
+        if let Some(cluster) = cluster.filter(|c| !c.is_empty()) {
+            query.push(("cluster", cluster));
+        }
+    }
+    query
+}
+
 #[tauri::command]
 pub async fn terminate_server(
     state: tauri::State<'_, State>,
     name: String,
+    cluster: Option<String>,
+    agones: Option<bool>,
 ) -> Result<(), TauriError> {
     let res = state
         .client
         .delete(format!("{}/servers/{}", state.server_url, name))
+        .query(&server_target(cluster, agones))
         .send()
         .await?;
 
@@ -1618,10 +1642,13 @@ pub async fn terminate_server(
 pub async fn download_server_logs(
     state: tauri::State<'_, State>,
     name: String,
+    cluster: Option<String>,
+    agones: Option<bool>,
 ) -> Result<(), TauriError> {
     let res = state
         .client
         .post(format!("{}/servers/{}/logs", state.server_url, name))
+        .query(&server_target(cluster, agones))
         .send()
         .await?;
 
@@ -1636,10 +1663,13 @@ pub async fn download_server_logs(
 pub async fn copy_profile_data_from_gameserver(
     state: tauri::State<'_, State>,
     name: String,
+    cluster: Option<String>,
+    agones: Option<bool>,
 ) -> Result<(), TauriError> {
     let res = state
         .client
         .post(format!("{}/servers/{}/profile", state.server_url, name))
+        .query(&server_target(cluster, agones))
         .send()
         .await?;
 
@@ -1669,10 +1699,13 @@ pub async fn open_logs_folder(state: tauri::State<'_, State>) -> Result<(), Taur
 pub async fn start_gameserver_log_tail(
     state: tauri::State<'_, State>,
     name: String,
+    cluster: Option<String>,
+    agones: Option<bool>,
 ) -> Result<(), TauriError> {
     state
         .client
         .post(format!("{}/servers/{}/logs/tail", state.server_url, name))
+        .query(&server_target(cluster, agones))
         .send()
         .await?;
     Ok(())
@@ -2433,4 +2466,23 @@ pub async fn cancel_promotion(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_target;
+
+    #[test]
+    fn only_an_agones_server_sends_a_target() {
+        assert!(server_target(Some("c".to_string()), None).is_empty());
+        assert!(server_target(Some("c".to_string()), Some(false)).is_empty());
+        assert_eq!(
+            server_target(Some("c".to_string()), Some(true)),
+            vec![("agones", "true".to_string()), ("cluster", "c".to_string())]
+        );
+        assert_eq!(
+            server_target(Some(String::new()), Some(true)),
+            vec![("agones", "true".to_string())]
+        );
+    }
 }

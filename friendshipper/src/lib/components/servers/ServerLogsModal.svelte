@@ -2,8 +2,11 @@
 	import { Input, Modal } from 'flowbite-svelte';
 	import { listen } from '@tauri-apps/api/event';
 	import { startLogTail, stopLogTail } from '$lib/gameServers';
+	import type { ServerTarget } from '$lib/types';
 
 	export let serverName: string;
+	/** Where the server is, for an Agones server; Friendshipper's own servers leave it unset. */
+	export let target: ServerTarget | null = null;
 	export let showModal: boolean;
 
 	let lines: string[] = [];
@@ -26,7 +29,7 @@
 	const onOpen = async () => {
 		lines = [];
 		if (serverName) {
-			await startLogTail(serverName);
+			await startLogTail(serverName, target ?? undefined);
 		}
 	};
 

@@ -11,6 +11,7 @@ use futures::{AsyncBufReadExt, TryStreamExt};
 use json_patch::Patch as JsonPatch;
 use k8s_openapi::api::core::v1::{ConfigMap, Pod};
 use kube::api::{AttachParams, LogParams, Patch, PatchParams};
+use kube::core::{ApiResource, DynamicObject, GroupVersionKind};
 use kube::{
     api::{DeleteParams, ListParams, PostParams},
     Api, Client,
@@ -19,7 +20,7 @@ use rand::{distributions::Alphanumeric, Rng};
 use serde_json::json;
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, instrument};
+use tracing::{debug, error, info, instrument, warn};
 
 use crate::clients::argo::{ArgoClient, LogChunk};
 use crate::types::argo::workflow::{
@@ -77,6 +78,12 @@ fn unreachable_message(e: &kube::Error) -> String {
         "Couldn't reach the Kubernetes cluster: {}",
         causes.join(": ")
     )
+}
+
+/// The namespace's `agones.dev/v1` GameServers.
+fn agones_gameservers(client: Client) -> Api<DynamicObject> {
+    let resource = ApiResource::from_gvk(&GroupVersionKind::gvk("agones.dev", "v1", "GameServer"));
+    Api::default_namespaced_with(client, &resource)
 }
 
 impl KubeClient {
@@ -269,17 +276,18 @@ impl KubeClient {
     pub async fn list_gameservers(
         &self,
         sha: Option<String>,
+        include_agones: bool,
     ) -> Result<Vec<GameServerResults>, CoreError> {
         let client = Client::try_from(self.kubeconfig().await?).unwrap();
         let mut lp = ListParams::default();
-        let api: Api<GameServer> = Api::default_namespaced(client);
+        let api: Api<GameServer> = Api::default_namespaced(client.clone());
 
-        if let Some(sha) = sha {
+        if let Some(sha) = &sha {
             lp = lp.labels(format!("{SHA_LABEL_KEY}={sha}").as_str());
         }
 
-        match api.list(&lp).await {
-            Ok(res) => Ok(res
+        let mut servers = match api.list(&lp).await {
+            Ok(res) => res
                 .items
                 .iter()
                 .map(|i| {
@@ -305,10 +313,38 @@ impl KubeClient {
                         version: i.spec.version.clone(),
                         creation_timestamp: i.metadata.creation_timestamp.clone().unwrap(),
                         ready,
+                        agones: None,
                     }
                 })
-                .collect::<Vec<GameServerResults>>()),
-            Err(e) => Err(self.handle_kube_error(e).await),
+                .collect::<Vec<GameServerResults>>(),
+            Err(e) => return Err(self.handle_kube_error(e).await),
+        };
+
+        if include_agones {
+            servers.extend(Self::list_agones_gameservers(client, sha.as_deref()).await);
+        }
+        Ok(servers)
+    }
+
+    /// Lists the namespace's Agones GameServers, Fleet and on-demand, for a build when `sha` is given. A
+    /// cluster without Agones, or one that refuses the read, lists none.
+    async fn list_agones_gameservers(client: Client, sha: Option<&str>) -> Vec<GameServerResults> {
+        let api = agones_gameservers(client);
+        let mut lp = ListParams::default();
+        if let Some(sha) = sha {
+            lp = lp.labels(&format!("{}={sha}", fleet_api::game_server_labels::VERSION));
+        }
+
+        match api.list(&lp).await {
+            Ok(res) => res
+                .items
+                .iter()
+                .filter_map(GameServerResults::from_agones)
+                .collect(),
+            Err(e) => {
+                warn!("Couldn't list Agones GameServers: {e}");
+                Vec::new()
+            }
         }
     }
 
@@ -404,21 +440,34 @@ impl KubeClient {
         }
     }
 
+    /// Deletes an `agones.dev/v1` GameServer, never Friendshipper's own GameServer of the same name. Agones
+    /// then stops its pod; a Fleet replaces a server it loses.
+    #[instrument(skip(self))]
+    pub async fn delete_agones_gameserver(&self, name: &str) -> Result<(), CoreError> {
+        let client = Client::try_from(self.kubeconfig().await?)?;
+        match agones_gameservers(client)
+            .delete(name, &DeleteParams::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self.handle_kube_error(e).await),
+        }
+    }
+
     #[instrument(skip(self))]
     pub async fn get_logs_for_gameserver(
         &self,
         name: &str,
         previous: bool,
+        container: Option<&str>,
     ) -> Result<Option<String>, CoreError> {
         let client = Client::try_from(self.kubeconfig().await?).unwrap();
         let api: Api<Pod> = Api::default_namespaced(client);
 
-        let lp = match previous {
-            true => LogParams {
-                previous: true,
-                ..Default::default()
-            },
-            false => LogParams::default(),
+        let lp = LogParams {
+            previous,
+            container: container.map(String::from),
+            ..Default::default()
         };
 
         match api.logs(name, &lp).await {
@@ -442,13 +491,18 @@ impl KubeClient {
     }
 
     #[instrument(skip(self))]
-    pub async fn tail_logs_for_gameserver(&self, name: &str) -> Result<(), CoreError> {
+    pub async fn tail_logs_for_gameserver(
+        &self,
+        name: &str,
+        container: Option<&str>,
+    ) -> Result<(), CoreError> {
         let client = Client::try_from(self.kubeconfig().await?).unwrap();
         let api: Api<Pod> = Api::default_namespaced(client);
 
         let lp = LogParams {
             follow: true,
             since_seconds: Some(30),
+            container: container.map(String::from),
             ..Default::default()
         };
 
@@ -482,14 +536,18 @@ impl KubeClient {
         name: &str,
         folder: &str,
         dest: &str,
+        container: Option<&str>,
     ) -> Result<(), CoreError> {
         let client = Client::try_from(self.kubeconfig().await?)?;
         let api: Api<Pod> = Api::default_namespaced(client);
 
-        let ap: AttachParams = AttachParams::default()
+        let mut ap: AttachParams = AttachParams::default()
             .stdin(false)
             .stdout(true)
             .stderr(false);
+        if let Some(container) = container {
+            ap = ap.container(container);
+        }
 
         let mut tar = api
             .exec(name, vec!["tar", "-C", folder, "-zc", "-O", "."], &ap)
