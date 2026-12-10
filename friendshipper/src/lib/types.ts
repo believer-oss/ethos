@@ -284,6 +284,23 @@ export interface GameServerResult {
 	version: string;
 	creationTimestamp: string;
 	ready: boolean;
+	// Set for an Agones GameServer, which the backend allocates; absent for Friendshipper's own servers.
+	agones?: AgonesServerInfo;
+}
+
+// Which server an action is for. Friendshipper's own servers send neither field; an Agones server sends
+// agones and the cluster it was listed from (none for the default cluster).
+export interface ServerTarget {
+	agones?: boolean;
+	cluster?: string;
+}
+
+export interface AgonesServerInfo {
+	// The Agones state, e.g. "Ready" or "Allocated".
+	state: string;
+	allocationMode: 'fleet' | 'onDemand';
+	shard?: string | null;
+	map?: string | null;
 }
 
 export interface LaunchRequest {
